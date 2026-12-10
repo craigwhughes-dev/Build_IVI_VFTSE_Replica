@@ -278,30 +278,35 @@ def compute_vftse(near_rows, next_rows, days_near, days_next, risk_free_rate):
     }
 
 
+def fetch_and_compute_ftse(ib):
+    """Run the full FTSE pipeline on an already-connected IB session and
+    return compute_vftse's result dict. Shared by main() (interactive,
+    prints progress) and nightly_run.py (unattended, logs to a file).
+    """
+    underlying = Index(symbol="Z", exchange="ICEEU", currency="GBP")
+    ib.qualifyContracts(underlying)
+
+    near_tc, near_strikes, near_exp, days_near, next_tc, next_strikes, next_exp, days_next = (
+        pick_expiries(ib, underlying, trading_classes=["ESX"])
+    )
+
+    # Band wide enough to find the two-zero-bid cutoff in both wings;
+    # ATM was observed ~10975-11000 in the initial probe.
+    band_lo, band_hi = 9000, 13000
+
+    near_contract = {**FTSE_CONTRACT, "tradingClass": near_tc}
+    next_contract = {**FTSE_CONTRACT, "tradingClass": next_tc}
+    near_rows = fetch_chain(ib, near_strikes, near_exp, near_contract, band_lo, band_hi)
+    next_rows = fetch_chain(ib, next_strikes, next_exp, next_contract, band_lo, band_hi)
+
+    return compute_vftse(near_rows, next_rows, days_near, days_next, RISK_FREE_RATE)
+
+
 def main():
     ib = connect()
     try:
-        underlying = Index(symbol="Z", exchange="ICEEU", currency="GBP")
-        ib.qualifyContracts(underlying)
-
-        near_tc, near_strikes, near_exp, days_near, next_tc, next_strikes, next_exp, days_next = (
-            pick_expiries(ib, underlying, trading_classes=["ESX"])
-        )
-        print(f"near expiry {near_exp} ({days_near}d), next expiry {next_exp} ({days_next}d)")
-
-        # Band wide enough to find the two-zero-bid cutoff in both wings;
-        # ATM was observed ~10975-11000 in the initial probe.
-        band_lo, band_hi = 9000, 13000
-
-        near_contract = {**FTSE_CONTRACT, "tradingClass": near_tc}
-        next_contract = {**FTSE_CONTRACT, "tradingClass": next_tc}
-        near_rows = fetch_chain(ib, near_strikes, near_exp, near_contract, band_lo, band_hi)
-        next_rows = fetch_chain(ib, next_strikes, next_exp, next_contract, band_lo, band_hi)
-        print(f"near chain: {len(near_rows)} strikes, next chain: {len(next_rows)} strikes")
-
-        result = compute_vftse(near_rows, next_rows, days_near, days_next, RISK_FREE_RATE)
-
-        print(f"\nVFTSE (30-day) = {result['vftse']}")
+        result = fetch_and_compute_ftse(ib)
+        print(f"VFTSE (30-day) = {result['vftse']}")
         print(f"  near-term: {result['near_term']}")
         print(f"  next-term: {result['next_term']}")
     finally:
