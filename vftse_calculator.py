@@ -34,6 +34,9 @@ import math
 
 from ib_async import IB, Index, Option
 
+from ois_curve import fetch_boe_ois_curve
+from retry import retry_with_backoff
+
 logger = logging.getLogger(__name__)
 
 HOST = "127.0.0.1"
@@ -54,19 +57,18 @@ FTSE_CONTRACT = {
 }
 
 # Ground rules v2.6 section 6.5.5: FTSE IVI prices each leg off the OIS
-# term rate maturing closest to that leg's expiration, picked from these
-# eight tenors. The rates themselves are a placeholder (flat, not wired to
-# a real SONIA OIS curve) -- same caveat as this project's risk-free rate
-# always had, just now correctly structured as a curve-lookup rather than
-# a single flat number, matching the real methodology.
-OIS_TERM_DAYS = [7, 14, 30, 60, 90, 180, 270, 365]
-PLACEHOLDER_OIS_CURVE = {days: 0.0375 for days in OIS_TERM_DAYS}
+# term rate maturing closest to that leg's expiration. ois_curve.py fetches
+# the real curve (free, daily, from the Bank of England) at run time; see
+# that module's docstring for why there's no sub-1-month tenor.
 
 
 def connect(client_id=CLIENT_ID):
     logger.info("Connecting to IB Gateway at %s:%s (clientId=%s)", HOST, PORT, client_id)
     ib = IB()
-    ib.connect(HOST, PORT, clientId=client_id, timeout=15)
+    retry_with_backoff(
+        lambda: ib.connect(HOST, PORT, clientId=client_id, timeout=15),
+        label="IB Gateway connect",
+    )
     ib.reqMarketDataType(3)  # delayed data, no live subscription held
     logger.info("Connected to IB Gateway")
     return ib
@@ -142,8 +144,11 @@ def pool_expiries_by_class(expirations_by_class, trading_classes, today):
 
 
 def pick_expiries(ib, underlying, trading_classes):
-    chains = ib.reqSecDefOptParams(
-        underlying.symbol, "", underlying.secType, underlying.conId
+    chains = retry_with_backoff(
+        lambda: ib.reqSecDefOptParams(
+            underlying.symbol, "", underlying.secType, underlying.conId
+        ),
+        label="reqSecDefOptParams",
     )
     by_class = {tc: next(c for c in chains if c.tradingClass == tc) for tc in trading_classes}
     expirations_by_class = {tc: c.expirations for tc, c in by_class.items()}
@@ -184,7 +189,8 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
     )
     qualified = []
     for i in range(0, len(contracts), chunk_size):
-        batch = ib.qualifyContracts(*contracts[i : i + chunk_size])
+        chunk = contracts[i : i + chunk_size]
+        batch = retry_with_backoff(lambda c=chunk: ib.qualifyContracts(*c), label="qualifyContracts")
         qualified.extend(c for c in batch if c is not None and c.conId)
     logger.info("Qualified %d/%d contracts for expiry %s", len(qualified), len(contracts), expiry)
 
@@ -192,7 +198,7 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
     rows = {}
     for i in range(0, len(qualified), chunk_size):
         batch = qualified[i : i + chunk_size]
-        tickers = ib.reqTickers(*batch)
+        tickers = retry_with_backoff(lambda b=batch: ib.reqTickers(*b), label="reqTickers")
         for t in tickers:
             k = t.contract.strike
             right = t.contract.right
@@ -313,7 +319,7 @@ def pick_nearest_ois_rate(rate_curve, days_to_expiry):
     """Ground rules v2.6 section 6.5.5: use the OIS term rate maturing
     closest to the option's expiration. The ground rules don't specify a
     tie-break rule; min() keeps the first minimum it finds, which for a
-    curve built from OIS_TERM_DAYS (ascending) means the shorter of two
+    curve built from ascending tenor-in-days keys means the shorter of two
     equidistant tenors -- a deterministic, defensible default rather than
     an arbitrary one.
     """
@@ -391,7 +397,7 @@ def fetch_and_compute_ftse(ib):
     """
     logger.info("Qualifying FTSE 100 index underlying (Z/ICEEU)")
     underlying = Index(symbol="Z", exchange="ICEEU", currency="GBP")
-    ib.qualifyContracts(underlying)
+    retry_with_backoff(lambda: ib.qualifyContracts(underlying), label="qualifyContracts (underlying)")
     logger.info("Underlying qualified (conId=%s)", underlying.conId)
 
     logger.info("Resolving near/next expiries bracketing the 30-day target")
@@ -412,8 +418,12 @@ def fetch_and_compute_ftse(ib):
     near_rows = fetch_chain(ib, near_strikes, near_exp, near_contract, band_lo, band_hi)
     next_rows = fetch_chain(ib, next_strikes, next_exp, next_contract, band_lo, band_hi)
 
+    logger.info("Fetching real GBP SONIA OIS curve from the Bank of England")
+    rate_curve = fetch_boe_ois_curve()
+    logger.info("OIS curve fetched: %d tenors", len(rate_curve))
+
     logger.info("Computing FTSE 100 IVI from near/next-term chains")
-    result = compute_vftse(near_rows, next_rows, days_near, days_next, PLACEHOLDER_OIS_CURVE)
+    result = compute_vftse(near_rows, next_rows, days_near, days_next, rate_curve)
     logger.info("FTSE 100 IVI computed: %s", result["vftse"])
     return result
 

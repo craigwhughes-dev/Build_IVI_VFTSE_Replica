@@ -21,6 +21,10 @@ Rules for the Management of the FTSE Implied Volatility Index Series, v2.6), app
   over time. Each run writes its own timestamped step-by-step log under `logs/` (gitignored).
 - `logging_setup.py` — shared logging setup for `nightly_run.py`: one logfile per run under `logs/`,
   mirrored to console, with IBKR's own harmless per-strike chain noise filtered out.
+- `ois_curve.py` — fetches the real GBP SONIA OIS term-rate curve the Bank of England publishes free,
+  daily, no registration (there's no API — this parses the same spreadsheet a human would download).
+  Unit tests in `test_ois_curve.py` cover the parsing/selection logic against a synthetic in-memory
+  workbook, not the live network fetch.
 - `ftse_vol_sanity_check.py` — a behavioral smoke-test, not a formula validation: checks that a real
   FTSE 100 proxy (ISF.L) and VIX behave the way a price/fear-gauge pair should (anti-correlated daily
   moves, VIX spiking during known crash windows). Self-contained: reads the bundled real-data snapshot
@@ -37,9 +41,10 @@ Per the official Ground Rules v2.6 (August 2026):
   rest.
 - **Strike selection**: every strike with a non-zero quoted price is included — zero-price strikes
   are simply skipped wherever they fall.
-- **Rate**: a real OIS term-rate curve (nearest-tenor lookup across 1wk–12mo). `vftse_calculator.py`
-  currently uses a flat placeholder curve (`PLACEHOLDER_OIS_CURVE`) since a live SONIA OIS curve
-  source isn't wired in yet — the formula is spec-correct, the rate input is not yet real.
+- **Rate**: a real GBP SONIA OIS term-rate curve (nearest-tenor lookup), fetched live from the Bank
+  of England for every run (see `ois_curve.py`). The published curve's shortest point is 1 month, so
+  a near-term leg expiring sooner than that falls back to the 1-month rate as the nearest available
+  tenor — there's no free published sub-1-month OIS point.
 - **Roll cutoff**: near-term options roll at 7 days to expiry.
 
 ## Requirements
@@ -47,15 +52,18 @@ Per the official Ground Rules v2.6 (August 2026):
 - Python 3, invoked as `py -3` (not `python`/`python3` on Windows).
 - `ib_async==2.1.0` (pinned — the 3.x line needs a newer Gateway server version than older
   installs report).
+- `openpyxl==3.1.5` (reads the Bank of England's OIS curve spreadsheet; there's no API for it).
 - A running IB Gateway or TWS instance on `127.0.0.1:4002`, logged in to an account with at least
   delayed market data access. No paid data subscription is required for the FTSE calculator.
+- Internet access to `bankofengland.co.uk` (fetches the real OIS curve every run — no caching. The
+  download retries transient failures 3x with exponential backoff; if all three fail, the whole run
+  fails loudly rather than silently falling back to a stale/fake rate).
 
 ## Status
 
-The calculator implements the real, documented FTSE IVI formula end to end and produces live numbers
-against a paper account. The OIS rate curve is still a flat placeholder, not a real SONIA curve.
-Three of the formula's sub-calculations are cross-checked against the Ground Rules v2.6 worked
-example and match to its stated precision. There is no free source of FTSE Russell's own published
-FTSE 100 IVI values to validate the final number against exactly — see
-`test_ftse_vol_sanity_check.py` and FTSE Russell's own public factsheet for its typical historical
-range instead.
+The calculator implements the real, documented FTSE IVI formula end to end, with a real daily-fetched
+OIS curve, and produces live numbers against a paper account. Three of the formula's sub-calculations
+are cross-checked against the Ground Rules v2.6 worked example and match to its stated precision.
+There is no free source of FTSE Russell's own published FTSE 100 IVI values to validate the final
+number against exactly — see `test_ftse_vol_sanity_check.py` and FTSE Russell's own public factsheet
+for its typical historical range instead.

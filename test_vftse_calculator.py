@@ -1,5 +1,6 @@
 import datetime
 import math
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -7,10 +8,13 @@ from vftse_calculator import (
     bracket_30_days,
     calculate_single_term_variance,
     compute_vftse,
+    connect,
+    fetch_chain,
     integrate_unequal_simpson,
     ivi_correction_term,
     linear_interval,
     mid_or_fallback,
+    pick_expiries,
     pick_nearest_ois_rate,
     pool_expiries_by_class,
     select_otm_prices,
@@ -308,3 +312,47 @@ class TestComputeVftse:
         assert result["near_term"]["days"] == 10
         assert result["next_term"]["days"] == 40
         assert result["vftse"] > 0
+
+
+class TestIbkrCallsRetryOnFailure:
+    """Every IBKR network call goes through retry_with_backoff; these confirm
+    the wrapping actually retries rather than just compiling. Backoff timing
+    itself is covered once, generically, in test_retry.py.
+    """
+
+    def test_connect_retries_ib_connect(self):
+        fake_ib = MagicMock()
+        fake_ib.connect.side_effect = [ConnectionRefusedError("down"), None]
+        with patch("vftse_calculator.IB", return_value=fake_ib), \
+             patch("retry.time.sleep"):
+            result = connect(client_id=999)
+        assert result is fake_ib
+        assert fake_ib.connect.call_count == 2
+
+    def test_pick_expiries_retries_req_sec_def_opt_params(self):
+        chain = MagicMock(tradingClass="ESX", expirations=["20261218", "20270115"], strikes=[10000.0])
+        fake_ib = MagicMock()
+        fake_ib.reqSecDefOptParams.side_effect = [ConnectionError("down"), [chain]]
+        underlying = MagicMock(symbol="Z", secType="IND", conId=123)
+
+        with patch("retry.time.sleep"):
+            pick_expiries(fake_ib, underlying, trading_classes=["ESX"])
+
+        assert fake_ib.reqSecDefOptParams.call_count == 2
+
+    def test_fetch_chain_retries_qualify_contracts_and_req_tickers(self):
+        qualified_contract = MagicMock(conId=1, strike=10000.0, right="C")
+        fake_ib = MagicMock()
+        fake_ib.qualifyContracts.side_effect = [
+            ConnectionError("down"), [qualified_contract, qualified_contract],
+        ]
+        ticker = MagicMock(bid=10.0, ask=11.0, close=10.5)
+        ticker.contract.strike = 10000.0
+        ticker.contract.right = "C"
+        fake_ib.reqTickers.side_effect = [TimeoutError("slow"), [ticker]]
+
+        with patch("retry.time.sleep"):
+            fetch_chain(fake_ib, [10000.0], "20261218", {"symbol": "Z"})
+
+        assert fake_ib.qualifyContracts.call_count == 2
+        assert fake_ib.reqTickers.call_count == 2
