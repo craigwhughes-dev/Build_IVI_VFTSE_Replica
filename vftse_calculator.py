@@ -1,7 +1,27 @@
 """
-VFTSE/IVI replica: Cboe VIX-style implied-volatility index for the FTSE 100,
-built from real FTSE 100 Index Option (ICE ticker ESX, IBKR trading class ESX
-under underlying symbol "Z" on exchange ICEEU) prices pulled live via IBKR.
+FTSE 100 Implied Volatility Index (IVI, formerly VFTSE) replica, built from
+real FTSE 100 Index Option (ICE ticker ESX, IBKR trading class ESX under
+underlying symbol "Z" on exchange ICEEU) prices pulled live via IBKR.
+
+This implements FTSE Russell's own published methodology (FTSE Implied
+Volatility Index Series, Ground Rules v2.6, August 2026 --
+lseg.com/content/dam/ftse-russell/en_us/documents/ground-rules/
+ftse-implied-volatility-index-series-ground-rules.pdf), not Cboe's VIX
+formula. An earlier version of this project implemented the Cboe formula
+instead, on the (reasonable but wrong) assumption that FTSE's "IVI" was a
+rebadged VIX replica; it isn't. That Cboe-style version is preserved
+separately at github.com/craigwhughes-dev/Build_VIX_Style_FTSE_Replica.
+The two formulas agree to second order near the money and diverge further
+from it -- see ivi_correction_term()'s docstring.
+
+Three pieces of this implementation (the linear and Simpson's-rule
+integration steps, and the near-term correction term) are checked in
+test_vftse_calculator.py against numbers taken directly from the ground
+rules' own worked example (FTSE MIB, Section 6) and match it exactly. A
+full end-to-end golden-value test isn't possible: that worked example's
+own tables omit most of its 30+22 strikes with a "..." (the document's own
+elision, not a fetch/extraction gap), so the complete input data needed to
+reproduce its final answer isn't publicly available.
 
 Requires: ib_async==2.1.0 (newer ib_async 3.x drops support for older
 TWS/Gateway server versions; this Gateway reports server version 225).
@@ -17,18 +37,11 @@ HOST = "127.0.0.1"
 PORT = 4002
 CLIENT_ID = 779  # must be unused by any other running IBKR client
 
-# Placeholder risk-free rate. Swap for the current Bank of England SONIA
-# rate (free daily series IUDSOIA on the BoE Statistical Interactive
-# Database) for precision -- this is a fixed approximation, not fetched.
-RISK_FREE_RATE = 0.0375
-
 MINUTES_PER_DAY = 1440.0
 MINUTES_PER_YEAR = 365.0 * MINUTES_PER_DAY
 TARGET_MINUTES = 30.0 * MINUTES_PER_DAY
 
-# Contract spec for FTSE 100 Index Options, passed to fetch_chain/pick_expiries
-# so other underlyings (e.g. SPX, for validating this formula against Cboe's
-# published VIX) can reuse the same fetch/calculation code.
+# Contract spec for FTSE 100 Index Options, passed to fetch_chain/pick_expiries.
 FTSE_CONTRACT = {
     "symbol": "Z",
     "exchange": "ICEEU",
@@ -36,6 +49,15 @@ FTSE_CONTRACT = {
     "tradingClass": "ESX",
     "multiplier": "1000",
 }
+
+# Ground rules v2.6 section 6.5.5: FTSE IVI prices each leg off the OIS
+# term rate maturing closest to that leg's expiration, picked from these
+# eight tenors. The rates themselves are a placeholder (flat, not wired to
+# a real SONIA OIS curve) -- same caveat as this project's risk-free rate
+# always had, just now correctly structured as a curve-lookup rather than
+# a single flat number, matching the real methodology.
+OIS_TERM_DAYS = [7, 14, 30, 60, 90, 180, 270, 365]
+PLACEHOLDER_OIS_CURVE = {days: 0.0375 for days in OIS_TERM_DAYS}
 
 
 def connect(client_id=CLIENT_ID):
@@ -49,7 +71,7 @@ def expiry_to_date(e):
     return datetime.date(int(e[:4]), int(e[4:6]), int(e[6:8]))
 
 
-def bracket_30_days(expirations, today, min_days_out=8):
+def bracket_30_days(expirations, today, min_days_out=7):
     """Pick the near/next expiry pair that brackets the 30-day target.
 
     Near-term must land <30 days out and next-term >=30 days out -- just
@@ -57,6 +79,12 @@ def bracket_30_days(expirations, today, min_days_out=8):
     this: right after a rollover both legs can land on the same side of
     30, and the variance interpolation would then silently extrapolate
     instead of failing loudly.
+
+    min_days_out=7 matches ground rules v2.6 section 6.2's roll cutoff:
+    "when there is less than one week (7 days) to expiration of the
+    near-term options FTSE IVI rolls to the second and third contract
+    months" -- so a near-term expiry is eligible right down to 7 days,
+    not 8.
     """
     eligible = sorted(
         e for e in expirations if (expiry_to_date(e) - today).days >= min_days_out
@@ -82,16 +110,14 @@ def pool_expiries_by_class(expirations_by_class, trading_classes, today):
     """Pick near/next expiries bracketing 30 days, pooled across one or
     more trading classes.
 
-    A single monthly series (e.g. FTSE's ESX, or SPX's own standard
-    monthly) is sometimes not enough: standard-monthly expiries alone can
-    be ~30+ days apart, landing entirely on one side of the 30-day target
-    for weeks at a stretch -- the same failure bracket_30_days was built to
-    reject. Cboe's real VIX methodology handles this for SPX by pooling the
-    standard monthly series with the SPXW weekly series; pass both trading
-    classes here to get the same behaviour. `trading_classes` is priority
-    ordered: when two classes share an expiration date, the first one
-    listed wins (matches Cboe using the standard series over the weekly
-    series on the dates both exist).
+    A single monthly series (e.g. FTSE's ESX) is sometimes not enough:
+    standard-monthly expiries alone can be ~30+ days apart, landing
+    entirely on one side of the 30-day target for weeks at a stretch --
+    the same failure bracket_30_days was built to reject. Pass more than
+    one trading class (e.g. a monthly plus a weekly series) to pool their
+    expirations and get a usable bracket more often. `trading_classes` is
+    priority ordered: when two classes share an expiration date, the
+    first one listed wins.
 
     expirations_by_class: {trading_class: [expiration strings]}.
     Returns (near_tc, near_exp, days_near, next_tc, next_exp, days_next).
@@ -175,12 +201,118 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
 
 
 def mid_or_fallback(bid, ask, close):
+    """Ground rules v2.6 section 5.1.4 defines Q(K) generically as the
+    bid-ask midpoint (the worked example instead uses the exchange's own
+    published settlement price, which isn't available to us over IBKR's
+    delayed data feed -- the midpoint is what that section's own general
+    formula calls for when settlement price isn't the input).
+    """
     if bid > 0 and ask > 0:
         return (bid + ask) / 2.0
     return close
 
 
+def select_otm_prices(rows, K0):
+    """Select the strike/price pairs FTSE IVI integrates over.
+
+    Ground rules v2.6 section 6.7.C: every strike below K0 contributes
+    its put price, every strike above K0 its call price, and K0 itself
+    the average of its put and call price -- any strike with a non-zero
+    price. There is no "stop after two consecutive zero-price strikes"
+    rule here: that's a Cboe VIX rule this project originally copied in
+    by mistake. FTSE's own rule is simpler -- it just skips zero-price
+    strikes wherever they fall and keeps going past them.
+    """
+    selected = []
+    for r in rows:
+        if r["strike"] < K0 and r["put_price"] > 0:
+            selected.append((r["strike"], r["put_price"]))
+        elif r["strike"] > K0 and r["call_price"] > 0:
+            selected.append((r["strike"], r["call_price"]))
+    k0_row = next(r for r in rows if r["strike"] == K0)
+    selected.append((K0, (k0_row["call_price"] + k0_row["put_price"]) / 2.0))
+    selected.sort()
+    return selected
+
+
+def linear_interval(k1, k2, f1, f2):
+    """Ground rules v2.6 equation (4): trapezoidal integral of f over [k1, k2]."""
+    return (k2 - k1) * (f2 + f1) / 2.0
+
+
+def unequal_interval_simpson_triple(dk1, dk2, f0, f1, f2):
+    """Ground rules v2.6 equation (3): the Unequal-Interval Simpson's Rule,
+    a generalisation of Simpson's Rule to a 3-point window [k0, k0+dk1+dk2]
+    that doesn't require dk1 == dk2.
+    """
+    return (dk1 + dk2) / (6.0 * dk1 * dk2) * (
+        (2.0 * dk1 - dk2) * dk2 * f0
+        + (dk1 + dk2) ** 2 * f1
+        + (2.0 * dk2 - dk1) * dk1 * f2
+    )
+
+
+def integrate_unequal_simpson(strikes, values):
+    """Ground rules v2.6 sections 5.2-5.4: integrate f(K) over the full
+    strike range by tiling the Unequal-Interval Simpson's Rule over
+    contiguous, non-overlapping groups of 3 strikes (sharing an endpoint
+    between adjacent groups, like ordinary composite Simpson's Rule).
+
+    When the strike count is even, one point can't be grouped into a
+    clean triple; the ground rules handle that with a linear (trapezoidal)
+    fit over the two *lowest* strikes specifically (section 5.4.2), not an
+    arbitrary end of the range, with Simpson's Rule covering the rest.
+    """
+    n = len(strikes)
+    if n < 2:
+        raise ValueError(f"need at least 2 strikes to integrate, got {n}")
+
+    total = 0.0
+    i = 0
+    if n % 2 == 0:
+        total += linear_interval(strikes[0], strikes[1], values[0], values[1])
+        i = 1
+
+    while i + 2 < n:
+        dk1 = strikes[i + 1] - strikes[i]
+        dk2 = strikes[i + 2] - strikes[i + 1]
+        total += unequal_interval_simpson_triple(dk1, dk2, values[i], values[i + 1], values[i + 2])
+        i += 2
+
+    return total
+
+
+def ivi_correction_term(F, K0):
+    """Ground rules v2.6 equation (2)'s exact correction term:
+    1 + ln(F/K0) - F/K0.
+
+    Cboe's VIX formula uses the quadratic approximation (F/K0-1)^2
+    instead (with the opposite sign, since Cboe subtracts it where FTSE
+    adds this one). A Taylor expansion of ln(x) around x=1 shows
+    1+ln(x)-x = -(x-1)^2/2 + O((x-1)^3), so the two formulas agree to
+    second order near the money and diverge from each other as F moves
+    further from K0.
+    """
+    ratio = F / K0
+    return 1.0 + math.log(ratio) - ratio
+
+
+def pick_nearest_ois_rate(rate_curve, days_to_expiry):
+    """Ground rules v2.6 section 6.5.5: use the OIS term rate maturing
+    closest to the option's expiration. The ground rules don't specify a
+    tie-break rule; min() keeps the first minimum it finds, which for a
+    curve built from OIS_TERM_DAYS (ascending) means the shorter of two
+    equidistant tenors -- a deterministic, defensible default rather than
+    an arbitrary one.
+    """
+    nearest_days = min(rate_curve, key=lambda d: abs(d - days_to_expiry))
+    return rate_curve[nearest_days]
+
+
 def calculate_single_term_variance(rows, T, R):
+    """Ground rules v2.6 Section 5 (equation 2) + Section 6 (step-by-step
+    guide): FTSE's own Implied Volatility Index formula.
+    """
     for row in rows:
         row["call_price"] = mid_or_fallback(
             row["call_bid"], row["call_ask"], row["call_close"]
@@ -191,77 +323,39 @@ def calculate_single_term_variance(rows, T, R):
 
     both = [r for r in rows if r["call_price"] > 0 and r["put_price"] > 0]
     forward_row = min(both, key=lambda r: abs(r["call_price"] - r["put_price"]))
-    K0_forward = forward_row["strike"]
-    F = K0_forward + math.exp(R * T) * (
+    F = forward_row["strike"] + math.exp(R * T) * (
         forward_row["call_price"] - forward_row["put_price"]
     )
 
     below_F = [r["strike"] for r in rows if r["strike"] <= F]
     K0 = max(below_F) if below_F else min(r["strike"] for r in rows)
 
-    by_strike = {r["strike"]: r for r in rows}
-    selected = []
-
-    puts_desc = sorted((r for r in rows if r["strike"] < K0),
-                        key=lambda r: -r["strike"])
-    zero_count = 0
-    for r in puts_desc:
-        if r["put_bid"] == 0:
-            zero_count += 1
-            if zero_count >= 2:
-                break
-            continue
-        zero_count = 0
-        selected.append({"strike": r["strike"], "price": r["put_price"]})
-
-    calls_asc = sorted((r for r in rows if r["strike"] > K0),
-                        key=lambda r: r["strike"])
-    zero_count = 0
-    for r in calls_asc:
-        if r["call_bid"] == 0:
-            zero_count += 1
-            if zero_count >= 2:
-                break
-            continue
-        zero_count = 0
-        selected.append({"strike": r["strike"], "price": r["call_price"]})
-
-    k0_row = by_strike[K0]
-    selected.append({
-        "strike": K0,
-        "price": (k0_row["call_price"] + k0_row["put_price"]) / 2.0,
-    })
-
-    selected.sort(key=lambda r: r["strike"])
+    selected = select_otm_prices(rows, K0)
     n = len(selected)
     if n < 2:
         raise ValueError(
-            f"only {n} strike(s) survived truncation around K0={K0} -- "
-            "not enough quoted bid/ask data to compute variance "
+            f"only {n} strike(s) with a non-zero price around K0={K0} -- "
+            "not enough quoted data to integrate "
             "(check the fetched chain actually has live bids near the money)"
         )
-    for i, r in enumerate(selected):
-        if i == 0:
-            r["delta_k"] = selected[1]["strike"] - selected[0]["strike"]
-        elif i == n - 1:
-            r["delta_k"] = selected[n - 1]["strike"] - selected[n - 2]["strike"]
-        else:
-            r["delta_k"] = (selected[i + 1]["strike"] - selected[i - 1]["strike"]) / 2.0
 
-    total = sum(
-        (r["delta_k"] / (r["strike"] ** 2)) * math.exp(R * T) * r["price"]
-        for r in selected
-    )
-    variance = (2.0 / T) * total - (1.0 / T) * ((F / K0 - 1.0) ** 2)
+    strikes = [k for k, _ in selected]
+    values = [price / (k ** 2) for k, price in selected]
+    integral = integrate_unequal_simpson(strikes, values)
+
+    variance = (2.0 / T) * (ivi_correction_term(F, K0) + math.exp(R * T) * integral)
     return variance, F, K0, n
 
 
-def compute_vftse(near_rows, next_rows, days_near, days_next, risk_free_rate):
+def compute_vftse(near_rows, next_rows, days_near, days_next, rate_curve):
     T1 = (days_near * MINUTES_PER_DAY) / MINUTES_PER_YEAR
     T2 = (days_next * MINUTES_PER_DAY) / MINUTES_PER_YEAR
 
-    var1, F1, K0_1, n1 = calculate_single_term_variance(near_rows, T1, risk_free_rate)
-    var2, F2, K0_2, n2 = calculate_single_term_variance(next_rows, T2, risk_free_rate)
+    r_near = pick_nearest_ois_rate(rate_curve, days_near)
+    r_next = pick_nearest_ois_rate(rate_curve, days_next)
+
+    var1, F1, K0_1, n1 = calculate_single_term_variance(near_rows, T1, r_near)
+    var2, F2, K0_2, n2 = calculate_single_term_variance(next_rows, T2, r_next)
 
     N_T1 = days_near * MINUTES_PER_DAY
     N_T2 = days_next * MINUTES_PER_DAY
@@ -290,7 +384,7 @@ def fetch_and_compute_ftse(ib):
         pick_expiries(ib, underlying, trading_classes=["ESX"])
     )
 
-    # Band wide enough to find the two-zero-bid cutoff in both wings;
+    # Band wide enough to cover both OTM wings with real quoted prices;
     # ATM was observed ~10975-11000 in the initial probe.
     band_lo, band_hi = 9000, 13000
 
@@ -299,14 +393,14 @@ def fetch_and_compute_ftse(ib):
     near_rows = fetch_chain(ib, near_strikes, near_exp, near_contract, band_lo, band_hi)
     next_rows = fetch_chain(ib, next_strikes, next_exp, next_contract, band_lo, band_hi)
 
-    return compute_vftse(near_rows, next_rows, days_near, days_next, RISK_FREE_RATE)
+    return compute_vftse(near_rows, next_rows, days_near, days_next, PLACEHOLDER_OIS_CURVE)
 
 
 def main():
     ib = connect()
     try:
         result = fetch_and_compute_ftse(ib)
-        print(f"VFTSE (30-day) = {result['vftse']}")
+        print(f"FTSE 100 IVI (30-day) = {result['vftse']}")
         print(f"  near-term: {result['near_term']}")
         print(f"  next-term: {result['next_term']}")
     finally:

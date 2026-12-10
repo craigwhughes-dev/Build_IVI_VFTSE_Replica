@@ -7,8 +7,14 @@ from vftse_calculator import (
     bracket_30_days,
     calculate_single_term_variance,
     compute_vftse,
+    integrate_unequal_simpson,
+    ivi_correction_term,
+    linear_interval,
     mid_or_fallback,
+    pick_nearest_ois_rate,
     pool_expiries_by_class,
+    select_otm_prices,
+    unequal_interval_simpson_triple,
 )
 
 
@@ -48,18 +54,20 @@ class TestMidOrFallback:
 class TestCalculateSingleTermVariance:
     def test_matches_hand_calculated_value(self):
         # Hand-derived expected variance for the symmetric chain above,
-        # at T=1, R=0: variance = 2 * sum(deltaK/K^2 * price) - (F/K0 - 1)^2.
+        # at T=1, R=0, using the real FTSE IVI formula (Unequal-Interval
+        # Simpson's Rule + exact log correction term, Ground Rules v2.6).
         rows = symmetric_chain()
         variance, F, K0, n = calculate_single_term_variance(rows, T=1.0, R=0.0)
 
         assert F == pytest.approx(100.0)
         assert K0 == pytest.approx(100.0)
         assert n == 5
-        assert variance == pytest.approx(0.0141367094, rel=1e-6)
+        assert variance == pytest.approx(0.012424091302267605, rel=1e-9)
 
-    def test_two_consecutive_zero_bids_truncate_the_wing(self):
-        # Puts below K0=100: 95,90,85,80 have real bids; 75 and 70 are
-        # zero-bid (consecutive) and must stop inclusion before 65,60.
+    def test_zero_price_strike_is_skipped_but_does_not_truncate_the_wing(self):
+        # FTSE IVI has no "two consecutive zero-bid" cutoff: a zero-price
+        # strike in the middle of a wing is simply skipped, and strikes
+        # further out are still included.
         rows = [
             _row(60, put_bid=120, put_ask=130),
             _row(65, put_bid=80, put_ask=90),
@@ -73,23 +81,80 @@ class TestCalculateSingleTermVariance:
         ]
         variance, F, K0, n = calculate_single_term_variance(rows, T=1.0, R=0.0)
 
-        # Only 80, 85, 90, 95, 100 should survive the cutoff -> 5 strikes.
-        assert n == 5
+        # All non-zero strikes survive: 60,65,80,85,90,95,100 -> 7.
+        assert n == 7
         assert K0 == pytest.approx(100.0)
         assert math.isfinite(variance)
         assert variance > 0
 
-    def test_single_zero_bid_does_not_truncate(self):
-        # A lone zero-bid strike should be skipped but not stop the scan.
+
+def _priced_row(strike, call_price=0, put_price=0):
+    return {"strike": strike, "call_price": call_price, "put_price": put_price}
+
+
+class TestSelectOtmPrices:
+    def test_zero_price_strikes_are_skipped_without_stopping_the_scan(self):
         rows = [
-            _row(85, put_bid=20, put_ask=25),
-            _row(90, put_bid=0, put_ask=0),
-            _row(95, put_bid=5, put_ask=6),
-            _row(100, call_bid=5, call_ask=5, put_bid=5, put_ask=5),
+            _priced_row(85, put_price=20),
+            _priced_row(90, put_price=0),
+            _priced_row(95, put_price=5),
+            _priced_row(100, call_price=5, put_price=5),
         ]
-        _, _, _, n = calculate_single_term_variance(rows, T=1.0, R=0.0)
-        # 85, 95, 100 included (90 skipped but didn't break the scan) -> 3.
-        assert n == 3
+        selected = select_otm_prices(rows, K0=100)
+        strikes = [k for k, _ in selected]
+        # 90 (zero-price) is skipped, but 85 (further out) is still included.
+        assert strikes == [85, 95, 100]
+
+
+class TestIntegrationHelpers:
+    def test_linear_interval_matches_ground_rules_worked_example(self):
+        # Ground Rules v2.6 worked example: strikes 10500/11000, prices 1/3.
+        f1 = 1.0 / 10500.0 ** 2
+        f2 = 3.0 / 11000.0 ** 2
+        assert linear_interval(10500, 11000, f1, f2) == pytest.approx(8.4659e-6, rel=1e-4)
+
+    def test_simpson_triple_matches_ground_rules_worked_example(self):
+        # Ground Rules v2.6 worked example: strikes 11000/11500/12000, prices 3/7/7.
+        f0 = 3.0 / 11000.0 ** 2
+        f1 = 7.0 / 11500.0 ** 2
+        f2 = 7.0 / 12000.0 ** 2
+        result = unequal_interval_simpson_triple(500, 500, f0, f1, f2)
+        assert result == pytest.approx(4.7521e-5, rel=1e-4)
+
+    def test_integrate_handles_odd_strike_count(self):
+        strikes = [100, 105, 110]
+        values = [1.0, 2.0, 1.5]
+        expected = unequal_interval_simpson_triple(5, 5, 1.0, 2.0, 1.5)
+        assert integrate_unequal_simpson(strikes, values) == pytest.approx(expected)
+
+    def test_integrate_handles_even_strike_count_with_leading_linear_interval(self):
+        # Ground Rules 5.4.2: even strike count -> linear fit over the
+        # lowest two strikes, then Simpson's Rule over the remainder.
+        strikes = [100, 105, 110, 115]
+        values = [1.0, 2.0, 1.5, 1.0]
+        expected = linear_interval(100, 105, 1.0, 2.0) + unequal_interval_simpson_triple(
+            5, 5, 2.0, 1.5, 1.0
+        )
+        assert integrate_unequal_simpson(strikes, values) == pytest.approx(expected)
+
+
+class TestIviCorrectionTerm:
+    def test_matches_ground_rules_worked_example(self):
+        assert ivi_correction_term(16558, 16500) == pytest.approx(-6.1637e-6, rel=1e-4)
+
+
+class TestPickNearestOisRate:
+    def test_picks_exact_tenor(self):
+        curve = {7: 0.01, 30: 0.02, 90: 0.03}
+        assert pick_nearest_ois_rate(curve, 30) == 0.02
+
+    def test_picks_nearest_tenor(self):
+        curve = {7: 0.01, 30: 0.02, 90: 0.03}
+        assert pick_nearest_ois_rate(curve, 35) == 0.02
+
+    def test_ties_keep_the_shorter_tenor(self):
+        curve = {10: 0.01, 20: 0.02}
+        assert pick_nearest_ois_rate(curve, 15) == 0.01
 
 
 def scaled_chain(factor):
@@ -136,6 +201,19 @@ class TestBracket30Days:
         )
         assert days_near == 22
         assert days_next == 40
+
+    def test_default_min_days_out_is_seven(self):
+        # Ground Rules 6.2: roll when less than 7 days to expiry, so a
+        # 7-day expiry is eligible as the near-term leg by default.
+        expirations = [self._exp(d) for d in (7, 40)]
+        near, next_, days_near, days_next = bracket_30_days(expirations, self.TODAY)
+        assert days_near == 7
+        assert days_next == 40
+
+    def test_six_day_expiry_is_excluded_by_default(self):
+        expirations = [self._exp(d) for d in (6, 40)]
+        with pytest.raises(ValueError):
+            bracket_30_days(expirations, self.TODAY)
 
 
 class TestPoolExpiriesByClass:
@@ -213,7 +291,7 @@ class TestComputeVftse:
             next_rows=next_rows,
             days_near=days_near,
             days_next=days_next,
-            risk_free_rate=0.0,
+            rate_curve={days_near: 0.0, days_next: 0.0},
         )
 
         expected_vftse = round(100.0 * math.sqrt(expected_variance), 2)
@@ -225,7 +303,7 @@ class TestComputeVftse:
             next_rows=symmetric_chain(),
             days_near=10,
             days_next=40,
-            risk_free_rate=0.0375,
+            rate_curve={10: 0.0375, 40: 0.0375},
         )
         assert result["near_term"]["days"] == 10
         assert result["next_term"]["days"] == 40
