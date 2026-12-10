@@ -9,22 +9,23 @@ overnight, this script doesn't start or log it in.
 
 Never crashes with a raw traceback: a failed night still gets a row in
 history.csv (empty VFTSE, error message) so the series stays complete
-and gaps are visible, and gets a line in nightly_run.log for debugging.
-It does exit non-zero on failure, so Task Scheduler's own history still
-shows the run failed.
+and gaps are visible, and a full step-by-step log under logs/ (one
+timestamped file per run) for debugging. It does exit non-zero on
+failure, so Task Scheduler's own history still shows the run failed.
 """
 
 import csv
 import datetime
+import logging
 import sys
-import traceback
 from pathlib import Path
 
+from logging_setup import configure_logging
 from vftse_calculator import connect, fetch_and_compute_ftse
 
 HERE = Path(__file__).resolve().parent
 HISTORY_CSV = HERE / "history.csv"
-LOG_FILE = HERE / "nightly_run.log"
+LOG_DIR = HERE / "logs"
 CLIENT_ID_NIGHTLY = 795  # distinct from interactive runs (vftse_calculator=779, validate_spx_vix=780)
 
 HISTORY_FIELDS = [
@@ -32,11 +33,7 @@ HISTORY_FIELDS = [
     "next_days", "next_F", "next_K0", "next_n", "error",
 ]
 
-
-def log(message):
-    line = f"{datetime.datetime.now().isoformat(timespec='seconds')} {message}\n"
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(line)
+logger = logging.getLogger(__name__)
 
 
 def append_history(row):
@@ -61,6 +58,7 @@ def run():
         result = fetch_and_compute_ftse(ib)
     finally:
         ib.disconnect()
+        logger.info("Disconnected from IB Gateway")
 
     return {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -78,15 +76,17 @@ def run():
 
 
 def main():
+    configure_logging(LOG_DIR, "nightly_run")
+    logger.info("Nightly run starting")
     try:
         row = run()
     except Exception as exc:
         append_history(blank_row(str(exc)))
-        log(f"FAILED: {exc}\n{traceback.format_exc()}")
+        logger.error("Nightly run FAILED: %s", exc, exc_info=True)
         sys.exit(1)
 
     append_history(row)
-    log(f"OK vftse={row['vftse']}")
+    logger.info("Nightly run OK: vftse=%s", row["vftse"])
 
 
 if __name__ == "__main__":

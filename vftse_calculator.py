@@ -29,9 +29,12 @@ Connects to a running IB Gateway/TWS on 127.0.0.1:4002 (paper) by default.
 """
 
 import datetime
+import logging
 import math
 
 from ib_async import IB, Index, Option
+
+logger = logging.getLogger(__name__)
 
 HOST = "127.0.0.1"
 PORT = 4002
@@ -61,9 +64,11 @@ PLACEHOLDER_OIS_CURVE = {days: 0.0375 for days in OIS_TERM_DAYS}
 
 
 def connect(client_id=CLIENT_ID):
+    logger.info("Connecting to IB Gateway at %s:%s (clientId=%s)", HOST, PORT, client_id)
     ib = IB()
     ib.connect(HOST, PORT, clientId=client_id, timeout=15)
     ib.reqMarketDataType(3)  # delayed data, no live subscription held
+    logger.info("Connected to IB Gateway")
     return ib
 
 
@@ -173,11 +178,17 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
         for r in ("C", "P")
     ]
 
+    logger.info(
+        "Qualifying %d candidate contracts for expiry %s (%d strikes x C/P)",
+        len(contracts), expiry, len(candidates),
+    )
     qualified = []
     for i in range(0, len(contracts), chunk_size):
         batch = ib.qualifyContracts(*contracts[i : i + chunk_size])
         qualified.extend(c for c in batch if c is not None and c.conId)
+    logger.info("Qualified %d/%d contracts for expiry %s", len(qualified), len(contracts), expiry)
 
+    logger.info("Requesting ticker snapshots for %d contracts (expiry %s)", len(qualified), expiry)
     rows = {}
     for i in range(0, len(qualified), chunk_size):
         batch = qualified[i : i + chunk_size]
@@ -197,6 +208,7 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
             row[prefix + "ask"] = ask
             row[prefix + "close"] = close
 
+    logger.info("Received %d ticker rows for expiry %s", len(rows), expiry)
     return sorted(rows.values(), key=lambda r: r["strike"])
 
 
@@ -377,11 +389,18 @@ def fetch_and_compute_ftse(ib):
     return compute_vftse's result dict. Shared by main() (interactive,
     prints progress) and nightly_run.py (unattended, logs to a file).
     """
+    logger.info("Qualifying FTSE 100 index underlying (Z/ICEEU)")
     underlying = Index(symbol="Z", exchange="ICEEU", currency="GBP")
     ib.qualifyContracts(underlying)
+    logger.info("Underlying qualified (conId=%s)", underlying.conId)
 
+    logger.info("Resolving near/next expiries bracketing the 30-day target")
     near_tc, near_strikes, near_exp, days_near, next_tc, next_strikes, next_exp, days_next = (
         pick_expiries(ib, underlying, trading_classes=["ESX"])
+    )
+    logger.info(
+        "Near-term: %s expiry=%s (%d days). Next-term: %s expiry=%s (%d days)",
+        near_tc, near_exp, days_near, next_tc, next_exp, days_next,
     )
 
     # Band wide enough to cover both OTM wings with real quoted prices;
@@ -393,7 +412,10 @@ def fetch_and_compute_ftse(ib):
     near_rows = fetch_chain(ib, near_strikes, near_exp, near_contract, band_lo, band_hi)
     next_rows = fetch_chain(ib, next_strikes, next_exp, next_contract, band_lo, band_hi)
 
-    return compute_vftse(near_rows, next_rows, days_near, days_next, PLACEHOLDER_OIS_CURVE)
+    logger.info("Computing FTSE 100 IVI from near/next-term chains")
+    result = compute_vftse(near_rows, next_rows, days_near, days_next, PLACEHOLDER_OIS_CURVE)
+    logger.info("FTSE 100 IVI computed: %s", result["vftse"])
+    return result
 
 
 def main():
