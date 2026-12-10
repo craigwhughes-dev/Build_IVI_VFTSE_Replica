@@ -18,6 +18,14 @@ live from Interactive Brokers.
 - `test_vftse_calculator.py` — unit tests for the pure math (variance formula, wing-truncation rule,
   30-day expiry bracketing, multi-trading-class expiry pooling, time interpolation). Run with
   `py -3 -m pytest test_vftse_calculator.py -v`.
+- `nightly_run.py` / `run_nightly.bat` — unattended run for a Windows Scheduled Task, computes FTSE
+  VFTSE daily and appends a row to `history.csv` (gitignored, local only), building up a daily series
+  over time. Logs failures to `nightly_run.log` instead of crashing raw.
+- `ftse_vol_sanity_check.py` — a behavioral smoke-test, not a formula validation: checks that a real
+  FTSE 100 proxy (ISF.L) and VIX behave the way a price/fear-gauge pair should (anti-correlated daily
+  moves, VIX spiking during known crash windows). Self-contained: reads the bundled real-data snapshot
+  in `data/` (see `refresh_data.py` for where it came from), no external repo needed. Run with
+  `py -3 ftse_vol_sanity_check.py`; its checks are also asserted in `test_ftse_vol_sanity_check.py`.
 
 ## Requirements
 

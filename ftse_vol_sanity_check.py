@@ -2,10 +2,10 @@
 FTSE historical sanity backtest: a behavioral smoke-test, not proof.
 
 There's no real historical VFTSE/IVI series available (see
-data_sourcing_dead_ends memory) and no FTSE-specific implied-vol history
-in the sibling Strategy_Auto_Trader repo's data either -- only realized
-price data. So this checks the two behavioral properties a real fear
-gauge ought to show, using what *is* available there:
+data_sourcing_dead_ends memory) and no FTSE-specific implied-vol history in
+the source data either -- only realized price data. So this checks the two
+behavioral properties a real fear gauge ought to show, using what *is*
+available:
 
 1. Anti-correlation: ISF.L (iShares Core FTSE 100 ETF, LSE-listed, a real
    tradable FTSE proxy) daily returns vs VIX (US vol index, a cross-market
@@ -22,24 +22,20 @@ option chain (see validate_spx_vix.py). It only checks that "vol should
 behave like vol" holds in real market data, as a baseline sanity check
 before trusting the FTSE output means anything at all.
 
-Reads real daily closes directly from the sibling Strategy_Auto_Trader
-repo's cache (assumed to sit next to this repo, both under .../skills/):
-- data/cache/ibkr_daily/ISF.L.csv (FTSE 100 ETF proxy, real IBKR data from 2003)
-- data/cache/ibkr_daily/VIX.csv (US VIX index, real IBKR data from 1990)
-Doesn't copy that data in -- reads it in place, so it stays one source of
-truth and doesn't go stale here.
+Reads real daily closes from data/isf_l_daily.csv and data/vix_daily.csv,
+bundled in this repo (trimmed Date,Close snapshots of real IBKR daily data:
+ISF.L, the iShares Core FTSE 100 ETF, from 2003-04-29; VIX from 1990-01-02)
+so this runs standalone -- no sibling repo needed. See refresh_data.py for
+where that snapshot came from and how to update it.
 """
 
 import csv
-import datetime
 import statistics
 from pathlib import Path
 
-STRATEGY_AUTO_TRADER_DATA = (
-    Path(__file__).resolve().parents[1] / "Strategy_Auto_Trader" / "data" / "cache" / "ibkr_daily"
-)
-ISFL_CSV = STRATEGY_AUTO_TRADER_DATA / "ISF.L.csv"
-VIX_CSV = STRATEGY_AUTO_TRADER_DATA / "VIX.csv"
+HERE = Path(__file__).resolve().parent
+ISFL_CSV = HERE / "data" / "isf_l_daily.csv"
+VIX_CSV = HERE / "data" / "vix_daily.csv"
 
 # ISF.L did a 100:1 share consolidation on 2004-04-16 (real corporate
 # action, found by scanning for the one >30% single-day move in the
@@ -126,31 +122,57 @@ def vix_jump_pct(dates, vix_closes, start, end, pre_days=10):
     return (peak / baseline - 1.0) * 100.0 if baseline else None
 
 
-def main():
-    isfl = load_daily_closes(ISFL_CSV, date_col=0, close_col=4)
-    vix = load_daily_closes(VIX_CSV, date_col=0, close_col=1)
+# Thresholds for the two checks' pass/fail verdicts -- pulled out as named
+# constants so the test suite can assert against the same bar the script
+# prints against, instead of a second hand-copied number drifting out of
+# sync with it.
+ANTI_CORRELATION_THRESHOLD = -0.2
+EVENT_DRAWDOWN_THRESHOLD = -3.0
+EVENT_VIX_JUMP_THRESHOLD = 20.0
 
+
+def is_anti_correlated(corr):
+    return corr < ANTI_CORRELATION_THRESHOLD
+
+
+def event_reaction_ok(drawdown_pct, vix_jump_pct_):
+    return drawdown_pct < EVENT_DRAWDOWN_THRESHOLD and vix_jump_pct_ > EVENT_VIX_JUMP_THRESHOLD
+
+
+def load_aligned_returns():
+    """Load the bundled snapshot and return everything both main() and the
+    tests need: aligned dates/closes, and the outlier-filtered return series
+    used for the correlation check.
+    """
+    isfl = load_daily_closes(ISFL_CSV, date_col=0, close_col=1)
+    vix = load_daily_closes(VIX_CSV, date_col=0, close_col=1)
     dates, isfl_closes, vix_closes = align_by_date(isfl, vix)
-    print(f"Aligned {len(dates)} trading days, {dates[0]} to {dates[-1]} "
-          f"(ISF.L has data from {min(isfl)}, VIX from {min(vix)}).")
 
     isfl_returns = daily_returns(dates, isfl_closes)
     vix_changes = daily_returns(dates, vix_closes)  # % change in VIX level, not a "return" per se
 
     kept_isfl, excluded = exclude_outlier_returns(isfl_returns)
+    kept_dates = {d for d, _ in kept_isfl}
+    isfl_series = [r for d, r in kept_isfl]
+    vix_series = [r for d, r in vix_changes if d in kept_dates]
+
+    return dates, isfl_closes, vix_closes, isfl_series, vix_series, excluded
+
+
+def main():
+    dates, isfl_closes, vix_closes, isfl_series, vix_series, excluded = load_aligned_returns()
+    print(f"Aligned {len(dates)} trading days, {dates[0]} to {dates[-1]}.")
+
     if excluded:
         print(f"Excluded {len(excluded)} outlier day(s) as data artifacts "
               f"(>|{OUTLIER_RETURN_THRESHOLD:.0%}| move): "
               + ", ".join(f"{d} ({r:+.1%})" for d, r in excluded))
-    kept_dates = {d for d, _ in kept_isfl}
-    isfl_series = [r for d, r in kept_isfl]
-    vix_series = [r for d, r in vix_changes if d in kept_dates]
 
     corr = statistics.correlation(isfl_series, vix_series)
     print(f"\nCorrelation(ISF.L daily return, VIX daily change) = {corr:+.3f} "
           f"over {len(isfl_series)} days")
     print("  Expected: clearly negative (vol jumps when FTSE proxy drops). "
-          + ("OK" if corr < -0.2 else "UNEXPECTED -- investigate before trusting this proxy"))
+          + ("OK" if is_anti_correlated(corr) else "UNEXPECTED -- investigate before trusting this proxy"))
 
     print("\nKnown vol events -- ISF.L drawdown vs VIX jump in the same window:")
     for start, end, label in KNOWN_VOL_EVENTS:
@@ -159,7 +181,7 @@ def main():
         if dd is None or jump is None:
             print(f"  {label:35s} no data in range")
             continue
-        flag = "OK" if dd < -3 and jump > 20 else "WEAK"
+        flag = "OK" if event_reaction_ok(dd, jump) else "WEAK"
         print(f"  {label:35s} ISF.L drawdown {dd:6.1f}%   VIX jump {jump:6.1f}%   {flag}")
 
 

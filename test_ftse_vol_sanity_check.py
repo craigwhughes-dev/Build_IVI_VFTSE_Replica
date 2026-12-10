@@ -1,9 +1,15 @@
+import statistics
+
 import pytest
 
 from ftse_vol_sanity_check import (
+    KNOWN_VOL_EVENTS,
     align_by_date,
     daily_returns,
+    event_reaction_ok,
     exclude_outlier_returns,
+    is_anti_correlated,
+    load_aligned_returns,
     max_drawdown_pct,
     vix_jump_pct,
 )
@@ -63,3 +69,47 @@ class TestVixJumpPct:
         dates = ["2020-01-06", "2020-01-07"]
         vix = [40.0, 30.0]
         assert vix_jump_pct(dates, vix, "2020-01-06", "2020-01-07") is None
+
+
+@pytest.fixture(scope="module")
+def real_data():
+    return load_aligned_returns()
+
+
+class TestRealDataSanityCheck:
+    """Runs the actual sanity check against the bundled real-data snapshot
+    (data/isf_l_daily.csv, data/vix_daily.csv -- see refresh_data.py), so a
+    change that breaks the check's own logic fails here instead of only
+    being noticed by someone reading the script's printed output by eye.
+    """
+
+    def test_covers_the_full_real_history_both_series_have(self, real_data):
+        dates, *_ = real_data
+        # ISF.L (from 2003-04-29) is the shorter series, so it bounds the
+        # overlap; this is a floor, not an exact count, so it doesn't need
+        # updating every time refresh_data.py pulls in a few more days.
+        assert len(dates) > 5000
+        assert dates[0] <= "2003-05-01"
+
+    def test_excludes_the_known_2004_consolidation_artifact(self, real_data):
+        *_, excluded = real_data
+        excluded_dates = {d for d, _ in excluded}
+        assert "2004-04-16" in excluded_dates
+
+    def test_isfl_and_vix_are_anti_correlated(self, real_data):
+        *_, isfl_series, vix_series, _ = real_data
+        corr = statistics.correlation(isfl_series, vix_series)
+        assert is_anti_correlated(corr)
+        # A real regression bar, not just "negative": this dataset measured
+        # -0.394 when the check was built. A big drift either means the
+        # snapshot changed a lot or the calculation broke -- either way,
+        # worth a human looking rather than silently accepting any negative.
+        assert corr < -0.3
+
+    @pytest.mark.parametrize("start,end,label", KNOWN_VOL_EVENTS)
+    def test_known_vol_event_shows_drawdown_and_vix_spike(self, real_data, start, end, label):
+        dates, isfl_closes, vix_closes, *_ = real_data
+        dd = max_drawdown_pct(dates, isfl_closes, start, end)
+        jump = vix_jump_pct(dates, vix_closes, start, end)
+        assert dd is not None and jump is not None, f"{label}: no data in range"
+        assert event_reaction_ok(dd, jump), f"{label}: drawdown={dd:.1f}% jump={jump:.1f}%"
