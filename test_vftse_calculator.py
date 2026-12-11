@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from vftse_calculator import (
+    _req_tickers_resilient,
     bracket_30_days,
     calculate_single_term_variance,
     compute_vftse,
@@ -20,6 +21,27 @@ from vftse_calculator import (
     select_otm_prices,
     unequal_interval_simpson_triple,
 )
+
+
+class _FakeEvent:
+    """Minimal stand-in for ib_async's eventkit Event: supports += / -= to
+    register/unregister handlers, plus emit() for tests to fire one.
+    """
+
+    def __init__(self):
+        self._handlers = []
+
+    def __iadd__(self, handler):
+        self._handlers.append(handler)
+        return self
+
+    def __isub__(self, handler):
+        self._handlers.remove(handler)
+        return self
+
+    def emit(self, *args):
+        for handler in list(self._handlers):
+            handler(*args)
 
 
 def _row(strike, call_bid=0, call_ask=0, call_close=0, put_bid=0, put_ask=0, put_close=0):
@@ -356,3 +378,59 @@ class TestIbkrCallsRetryOnFailure:
 
         assert fake_ib.qualifyContracts.call_count == 2
         assert fake_ib.reqTickers.call_count == 2
+
+
+class TestReqTickersResilient:
+    """10197 ("No market data during competing live session") and friends
+    arrive async via ib.errorEvent, not as an exception reqTickers() raises
+    -- retry_with_backoff can't see them. _req_tickers_resilient retries
+    just the flagged contracts, and fails loud if they never clear.
+    """
+
+    def test_retries_only_the_contract_ib_flags_then_succeeds(self):
+        good_contract = MagicMock(conId=1, localSymbol="GOOD")
+        bad_contract = MagicMock(conId=2, localSymbol="BAD")
+        good_ticker = MagicMock(contract=good_contract)
+        retried_ticker = MagicMock(contract=bad_contract)
+
+        fake_ib = MagicMock()
+        fake_ib.errorEvent = _FakeEvent()
+        calls = {"n": 0}
+
+        def req_tickers(*contracts):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                fake_ib.errorEvent.emit(
+                    1, 10197, "No market data during competing live session", bad_contract
+                )
+                return [good_ticker]
+            return [retried_ticker]
+
+        fake_ib.reqTickers.side_effect = req_tickers
+
+        with patch("vftse_calculator.time.sleep"):
+            result = _req_tickers_resilient(fake_ib, [good_contract, bad_contract])
+
+        assert fake_ib.reqTickers.call_count == 2
+        by_conid = {t.contract.conId: t for t in result}
+        assert by_conid[1] is good_ticker
+        assert by_conid[2] is retried_ticker
+
+    def test_raises_after_exhausting_retries(self):
+        bad_contract = MagicMock(conId=2, localSymbol="BAD")
+        fake_ib = MagicMock()
+        fake_ib.errorEvent = _FakeEvent()
+
+        def req_tickers(*contracts):
+            fake_ib.errorEvent.emit(
+                1, 10197, "No market data during competing live session", bad_contract
+            )
+            return []
+
+        fake_ib.reqTickers.side_effect = req_tickers
+
+        with patch("vftse_calculator.time.sleep"):
+            with pytest.raises(RuntimeError, match="10197"):
+                _req_tickers_resilient(fake_ib, [bad_contract], retries=3)
+
+        assert fake_ib.reqTickers.call_count == 3

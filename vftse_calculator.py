@@ -31,6 +31,7 @@ Connects to a running IB Gateway/TWS on 127.0.0.1:4002 (paper) by default.
 import datetime
 import logging
 import math
+import time
 
 from ib_async import IB, Index, Option
 
@@ -42,6 +43,14 @@ logger = logging.getLogger(__name__)
 HOST = "127.0.0.1"
 PORT = 4002
 CLIENT_ID = 779  # must be unused by any other running IBKR client
+
+# IB error codes that mean "this contract's ticker came back incomplete",
+# raised asynchronously via ib.errorEvent rather than as an exception from
+# reqTickers() -- retry_with_backoff can't catch these since the call itself
+# "succeeds". 10197 ("No market data during competing live session": another
+# IBKR session already holds the live-data line on that contract) is the one
+# we've actually hit in practice and is usually transient.
+MARKET_DATA_ERROR_CODES = {10197}
 
 MINUTES_PER_DAY = 1440.0
 MINUTES_PER_YEAR = 365.0 * MINUTES_PER_DAY
@@ -162,6 +171,62 @@ def pick_expiries(ib, underlying, trading_classes):
     )
 
 
+def _req_tickers_resilient(ib, contracts, retries=6, backoff=2.0):
+    """reqTickers(*contracts), retrying only the contracts IB flags with a
+    MARKET_DATA_ERROR_CODES error via errorEvent during the request.
+
+    Default retries/backoff (2,4,8,16,32s, ~62s total) is sized to outlast
+    another app on the same IBKR account holding the live-data line for one
+    of its own request cycles, not to wait out a full hour -- that app's own
+    hold is expected to be seconds-to-low-minutes, not an hour.
+
+    Raises RuntimeError naming the still-failing contracts if any contract
+    keeps failing after `retries` attempts -- this project fails loudly
+    rather than silently zero-filling a quote IB never actually delivered.
+    """
+    failed = {}
+
+    def on_error(reqId, errorCode, errorString, contract):
+        if errorCode in MARKET_DATA_ERROR_CODES and contract is not None:
+            failed[contract.conId] = (contract, errorCode, errorString)
+
+    remaining = list(contracts)
+    tickers_by_conid = {}
+    for attempt in range(1, retries + 1):
+        failed.clear()
+        ib.errorEvent += on_error
+        try:
+            tickers = ib.reqTickers(*remaining)
+        finally:
+            ib.errorEvent -= on_error
+        for t in tickers:
+            tickers_by_conid[t.contract.conId] = t
+
+        if not failed:
+            return list(tickers_by_conid.values())
+
+        remaining = [c for c, _code, _err in failed.values()]
+        if attempt == retries:
+            break
+        wait = backoff * (2 ** (attempt - 1))
+        logger.warning(
+            "reqTickers: %d contract(s) failed with a market-data error, retrying in %.0fs (%s)",
+            len(remaining), wait,
+            "; ".join(f"{c.localSymbol}: {err} ({code})" for c, code, err in failed.values()),
+        )
+        time.sleep(wait)
+
+    unresolved = "; ".join(f"{c.localSymbol}: {err} ({code})" for c, code, err in failed.values())
+    logger.error(
+        "reqTickers: %d contract(s) still failing with a market-data error after %d attempts: %s",
+        len(failed), retries, unresolved,
+    )
+    raise RuntimeError(
+        f"reqTickers: {len(failed)} contract(s) still failing with a market-data error "
+        f"after {retries} attempts: {unresolved}"
+    )
+
+
 def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, chunk_size=150):
     """Fetch calls+puts for strikes in [band_lo, band_hi] at one expiry.
 
@@ -198,7 +263,9 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
     rows = {}
     for i in range(0, len(qualified), chunk_size):
         batch = qualified[i : i + chunk_size]
-        tickers = retry_with_backoff(lambda b=batch: ib.reqTickers(*b), label="reqTickers")
+        tickers = retry_with_backoff(
+            lambda b=batch: _req_tickers_resilient(ib, b), label="reqTickers"
+        )
         for t in tickers:
             k = t.contract.strike
             right = t.contract.right
