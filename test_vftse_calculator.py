@@ -352,7 +352,10 @@ class TestIbkrCallsRetryOnFailure:
         assert fake_ib.connect.call_count == 2
 
     def test_pick_expiries_retries_req_sec_def_opt_params(self):
-        chain = MagicMock(tradingClass="ESX", expirations=["20261218", "20270115"], strikes=[10000.0])
+        today = datetime.date.today()
+        near_exp = (today + datetime.timedelta(days=20)).strftime("%Y%m%d")
+        next_exp = (today + datetime.timedelta(days=35)).strftime("%Y%m%d")
+        chain = MagicMock(tradingClass="ESX", expirations=[near_exp, next_exp], strikes=[10000.0])
         fake_ib = MagicMock()
         fake_ib.reqSecDefOptParams.side_effect = [ConnectionError("down"), [chain]]
         underlying = MagicMock(symbol="Z", secType="IND", conId=123)

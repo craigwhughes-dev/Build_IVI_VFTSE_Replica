@@ -36,7 +36,7 @@ import time
 from ib_async import IB, Index, Option
 
 from ois_curve import fetch_boe_ois_curve
-from retry import retry_with_backoff
+from retry import retry_with_backoff, retry_with_reconnect
 
 logger = logging.getLogger(__name__)
 
@@ -71,16 +71,32 @@ FTSE_CONTRACT = {
 # that module's docstring for why there's no sub-1-month tenor.
 
 
+def _connect_socket(ib, client_id):
+    ib.connect(HOST, PORT, clientId=client_id, timeout=15)
+    ib.reqMarketDataType(3)  # delayed data, no live subscription held
+
+
 def connect(client_id=CLIENT_ID):
     logger.info("Connecting to IB Gateway at %s:%s (clientId=%s)", HOST, PORT, client_id)
     ib = IB()
-    retry_with_backoff(
-        lambda: ib.connect(HOST, PORT, clientId=client_id, timeout=15),
-        label="IB Gateway connect",
-    )
-    ib.reqMarketDataType(3)  # delayed data, no live subscription held
+    retry_with_backoff(lambda: _connect_socket(ib, client_id), label="IB Gateway connect")
     logger.info("Connected to IB Gateway")
     return ib
+
+
+def reconnect(ib, client_id=CLIENT_ID):
+    """Disconnect and reconnect `ib` in place (same IB() instance), so
+    callers already holding a reference to it keep working. Used by
+    retry_with_reconnect when a call hits a dead socket (Gateway/IBC
+    closed the TCP connection server-side) -- re-invoking the same call
+    on the same dead `ib` would just raise ConnectionError again.
+    """
+    logger.warning("Reconnecting to IB Gateway after dead-socket error (clientId=%s)", client_id)
+    try:
+        ib.disconnect()
+    except Exception:
+        pass
+    retry_with_backoff(lambda: _connect_socket(ib, client_id), label="IB Gateway reconnect")
 
 
 def expiry_to_date(e):
@@ -153,10 +169,11 @@ def pool_expiries_by_class(expirations_by_class, trading_classes, today):
 
 
 def pick_expiries(ib, underlying, trading_classes):
-    chains = retry_with_backoff(
+    chains = retry_with_reconnect(
         lambda: ib.reqSecDefOptParams(
             underlying.symbol, "", underlying.secType, underlying.conId
         ),
+        reconnect=lambda: reconnect(ib),
         label="reqSecDefOptParams",
     )
     by_class = {tc: next(c for c in chains if c.tradingClass == tc) for tc in trading_classes}
@@ -255,7 +272,11 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
     qualified = []
     for i in range(0, len(contracts), chunk_size):
         chunk = contracts[i : i + chunk_size]
-        batch = retry_with_backoff(lambda c=chunk: ib.qualifyContracts(*c), label="qualifyContracts")
+        batch = retry_with_reconnect(
+            lambda c=chunk: ib.qualifyContracts(*c),
+            reconnect=lambda: reconnect(ib),
+            label="qualifyContracts",
+        )
         qualified.extend(c for c in batch if c is not None and c.conId)
     logger.info("Qualified %d/%d contracts for expiry %s", len(qualified), len(contracts), expiry)
 
@@ -263,8 +284,10 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
     rows = {}
     for i in range(0, len(qualified), chunk_size):
         batch = qualified[i : i + chunk_size]
-        tickers = retry_with_backoff(
-            lambda b=batch: _req_tickers_resilient(ib, b), label="reqTickers"
+        tickers = retry_with_reconnect(
+            lambda b=batch: _req_tickers_resilient(ib, b),
+            reconnect=lambda: reconnect(ib),
+            label="reqTickers",
         )
         for t in tickers:
             k = t.contract.strike
@@ -464,7 +487,11 @@ def fetch_and_compute_ftse(ib):
     """
     logger.info("Qualifying FTSE 100 index underlying (Z/ICEEU)")
     underlying = Index(symbol="Z", exchange="ICEEU", currency="GBP")
-    retry_with_backoff(lambda: ib.qualifyContracts(underlying), label="qualifyContracts (underlying)")
+    retry_with_reconnect(
+        lambda: ib.qualifyContracts(underlying),
+        reconnect=lambda: reconnect(ib),
+        label="qualifyContracts (underlying)",
+    )
     logger.info("Underlying qualified (conId=%s)", underlying.conId)
 
     logger.info("Resolving near/next expiries bracketing the 30-day target")
