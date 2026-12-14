@@ -271,6 +271,30 @@ class TestPoolExpiriesByClass:
         assert (near_tc, days_near) == ("SPXW", 25)
         assert (next_tc, days_next) == ("SPX", 35)
 
+    def test_esx_monthly_alone_raises_on_the_live_crash_shape(self):
+        # 2026-12-14 production crash: ESX's nearest monthly expiry sat 33
+        # days out with nothing nearer, so near_candidates was empty.
+        # Locks that ESX-only still fails loudly (the bug), so a future
+        # change can't silently "fix" this by weakening bracket_30_days
+        # instead of pooling in a second class.
+        expirations_by_class = {"ESX": [self._exp(33), self._exp(64)]}
+        with pytest.raises(ValueError):
+            pool_expiries_by_class(expirations_by_class, ["ESX"], self.TODAY)
+
+    def test_esx_flx_pooling_closes_the_live_crash_gap(self):
+        # Same ESX shape as above, but with FLX (FTSE's weekly series)
+        # pooled in -- this is the actual fix: FLX's 26-day weekly fills
+        # the near-term leg ESX alone couldn't.
+        expirations_by_class = {
+            "ESX": [self._exp(33), self._exp(64)],
+            "FLX": [self._exp(11), self._exp(18), self._exp(26)],
+        }
+        near_tc, near_exp, days_near, next_tc, next_exp, days_next = pool_expiries_by_class(
+            expirations_by_class, ["ESX", "FLX"], self.TODAY
+        )
+        assert (near_tc, days_near) == ("FLX", 26)
+        assert (next_tc, days_next) == ("ESX", 33)
+
     def test_standard_series_wins_on_a_shared_expiration_date(self):
         # SPX monthly and SPXW weekly can both list the same third-Friday
         # date; the standard series (listed first) must take it, matching
