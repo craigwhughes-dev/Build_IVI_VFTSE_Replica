@@ -77,6 +77,11 @@ def run():
 
 def main():
     configure_logging(LOG_DIR, "nightly_run")
+
+    if datetime.date.today().weekday() >= 5:  # Sat=5, Sun=6
+        logger.info("Nightly run skipped: FTSE 100 doesn't trade on weekends")
+        return
+
     logger.info("Nightly run starting")
     try:
         row = run()
