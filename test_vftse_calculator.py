@@ -436,12 +436,13 @@ class TestReqTickersResilient:
         fake_ib.reqTickers.side_effect = req_tickers
 
         with patch("vftse_calculator.time.sleep"):
-            result = _req_tickers_resilient(fake_ib, [good_contract, bad_contract])
+            result, permission_failed = _req_tickers_resilient(fake_ib, [good_contract, bad_contract])
 
         assert fake_ib.reqTickers.call_count == 2
         by_conid = {t.contract.conId: t for t in result}
         assert by_conid[1] is good_ticker
         assert by_conid[2] is retried_ticker
+        assert permission_failed == {}
 
     def test_raises_after_exhausting_retries(self):
         bad_contract = MagicMock(conId=2, localSymbol="BAD")
@@ -461,3 +462,35 @@ class TestReqTickersResilient:
                 _req_tickers_resilient(fake_ib, [bad_contract], retries=3)
 
         assert fake_ib.reqTickers.call_count == 3
+
+    def test_permission_error_is_not_retried_and_is_reported_separately(self):
+        """354 ("not subscribed") is a permission failure, not a transient
+        competing-session blip -- it must not land in MARKET_DATA_ERROR_CODES'
+        retry loop, and the contract must come back flagged in
+        permission_failed rather than silently treated as a normal zero-price
+        quote.
+        """
+        ok_contract = MagicMock(conId=1, localSymbol="OK")
+        unsub_contract = MagicMock(conId=2, localSymbol="UNSUB")
+        ok_ticker = MagicMock(contract=ok_contract)
+        unsub_ticker = MagicMock(contract=unsub_contract, bid=0, ask=0, close=0)
+
+        fake_ib = MagicMock()
+        fake_ib.errorEvent = _FakeEvent()
+
+        def req_tickers(*contracts):
+            fake_ib.errorEvent.emit(
+                1, 354, "Requested market data is not subscribed", unsub_contract
+            )
+            return [ok_ticker, unsub_ticker]
+
+        fake_ib.reqTickers.side_effect = req_tickers
+
+        with patch("vftse_calculator.time.sleep"):
+            result, permission_failed = _req_tickers_resilient(fake_ib, [ok_contract, unsub_contract])
+
+        assert fake_ib.reqTickers.call_count == 1  # no retry triggered
+        by_conid = {t.contract.conId: t for t in result}
+        assert by_conid[1] is ok_ticker
+        assert by_conid[2] is unsub_ticker
+        assert permission_failed[2][1] == 354

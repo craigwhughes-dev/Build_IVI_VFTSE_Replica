@@ -52,6 +52,13 @@ CLIENT_ID = 779  # must be unused by any other running IBKR client
 # we've actually hit in practice and is usually transient.
 MARKET_DATA_ERROR_CODES = {10197}
 
+# IB error codes that mean "this contract has no data permission", not a
+# transient market-data glitch -- retrying won't help. Kept separate from
+# MARKET_DATA_ERROR_CODES so a permission failure gets logged and counted
+# distinctly instead of silently masquerading as a legitimate zero-price
+# quote (354 = "Requested market data is not subscribed").
+PERMISSION_ERROR_CODES = {354}
+
 MINUTES_PER_DAY = 1440.0
 MINUTES_PER_YEAR = 365.0 * MINUTES_PER_DAY
 TARGET_MINUTES = 30.0 * MINUTES_PER_DAY
@@ -200,12 +207,29 @@ def _req_tickers_resilient(ib, contracts, retries=6, backoff=2.0):
     Raises RuntimeError naming the still-failing contracts if any contract
     keeps failing after `retries` attempts -- this project fails loudly
     rather than silently zero-filling a quote IB never actually delivered.
+
+    Returns (tickers, permission_failed): permission_failed maps conId to
+    (contract, errorCode, errorString) for any contract that hit a
+    PERMISSION_ERROR_CODES error -- these are not retried (retrying a
+    subscription failure won't fix it) and their ticker, if IB still
+    returned one, carries a zero-price quote indistinguishable from a
+    legitimate no-quote strike unless the caller checks this dict.
     """
     failed = {}
+    permission_failed = {}
 
     def on_error(reqId, errorCode, errorString, contract):
-        if errorCode in MARKET_DATA_ERROR_CODES and contract is not None:
+        if contract is None:
+            return
+        if errorCode in MARKET_DATA_ERROR_CODES:
             failed[contract.conId] = (contract, errorCode, errorString)
+        elif errorCode in PERMISSION_ERROR_CODES:
+            permission_failed[contract.conId] = (contract, errorCode, errorString)
+            logger.warning(
+                "reqTickers: %s has no data permission (%s, code %d) -- "
+                "its quote will read as zero-price, not a real no-quote strike",
+                contract.localSymbol, errorString, errorCode,
+            )
 
     remaining = list(contracts)
     tickers_by_conid = {}
@@ -220,7 +244,7 @@ def _req_tickers_resilient(ib, contracts, retries=6, backoff=2.0):
             tickers_by_conid[t.contract.conId] = t
 
         if not failed:
-            return list(tickers_by_conid.values())
+            return list(tickers_by_conid.values()), permission_failed
 
         remaining = [c for c, _code, _err in failed.values()]
         if attempt == retries:
@@ -282,13 +306,15 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
 
     logger.info("Requesting ticker snapshots for %d contracts (expiry %s)", len(qualified), expiry)
     rows = {}
+    permission_failed_total = {}
     for i in range(0, len(qualified), chunk_size):
         batch = qualified[i : i + chunk_size]
-        tickers = retry_with_reconnect(
+        tickers, permission_failed = retry_with_reconnect(
             lambda b=batch: _req_tickers_resilient(ib, b),
             reconnect=lambda: reconnect(ib),
             label="reqTickers",
         )
+        permission_failed_total.update(permission_failed)
         for t in tickers:
             k = t.contract.strike
             right = t.contract.right
@@ -304,7 +330,13 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
             row[prefix + "ask"] = ask
             row[prefix + "close"] = close
 
-    logger.info("Received %d ticker rows for expiry %s", len(rows), expiry)
+    if permission_failed_total:
+        logger.warning(
+            "Received %d ticker rows for expiry %s (%d contract(s) had no data permission -- see warnings above)",
+            len(rows), expiry, len(permission_failed_total),
+        )
+    else:
+        logger.info("Received %d ticker rows for expiry %s", len(rows), expiry)
     return sorted(rows.values(), key=lambda r: r["strike"])
 
 
