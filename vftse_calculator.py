@@ -49,8 +49,13 @@ CLIENT_ID = 779  # must be unused by any other running IBKR client
 # reqTickers() -- retry_with_backoff can't catch these since the call itself
 # "succeeds". 10197 ("No market data during competing live session": another
 # IBKR session already holds the live-data line on that contract) is the one
-# we've actually hit in practice and is usually transient.
-MARKET_DATA_ERROR_CODES = {10197}
+# we've actually hit in practice and is usually transient. 10372 ("invalid
+# date format" on reqTickers) should never fire now that fetch_chain
+# normalizes lastTradeDateOrContractMonth back to a plain date after
+# qualifyContracts (which rewrites it to a timestamp+tz form on some
+# contract classes) -- kept here as a safety net so a future format drift
+# retries and raises loudly instead of silently dropping the strike.
+MARKET_DATA_ERROR_CODES = {10197, 10372}
 
 # IB error codes that mean "this contract has no data permission", not a
 # transient market-data glitch -- retrying won't help. Kept separate from
@@ -301,7 +306,18 @@ def fetch_chain(ib, strikes, expiry, contract_spec, band_lo=None, band_hi=None, 
             reconnect=lambda: reconnect(ib),
             label="qualifyContracts",
         )
-        qualified.extend(c for c in batch if c is not None and c.conId)
+        for c in batch:
+            if c is None or not c.conId:
+                continue
+            # qualifyContracts rewrites this field in place to IB's full
+            # canonical form (e.g. "20270115 10:15:00 GB" -- settlement
+            # time + timezone -- for early/weekly-settled ICEEU contracts).
+            # conId already resolves identity, so the date field is now
+            # redundant for that; reqTickers/reqMktData rejects anything
+            # but the plain yyyyMMdd form with error 10372, so strip back
+            # to it before this contract is reused there.
+            c.lastTradeDateOrContractMonth = c.lastTradeDateOrContractMonth[:8]
+            qualified.append(c)
     logger.info("Qualified %d/%d contracts for expiry %s", len(qualified), len(contracts), expiry)
 
     logger.info("Requesting ticker snapshots for %d contracts (expiry %s)", len(qualified), expiry)
